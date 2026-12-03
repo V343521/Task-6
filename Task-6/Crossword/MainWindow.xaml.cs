@@ -1,0 +1,567 @@
+﻿using System.Collections.ObjectModel;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Microsoft.Win32;
+
+namespace Crossword;
+
+public partial class MainWindow : Window
+{
+    private readonly ObservableCollection<Cell> Cells = new();
+    private readonly ObservableCollection<WordEntry> Words = new();
+    private int Size = 9;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+
+        GridControl.Tag = 9;                 // int, чтобы UniformGrid.Columns сработал
+        GridControl.ItemsSource = Cells;
+        WordsList.ItemsSource = Words;
+
+        Words.CollectionChanged += (_, _) =>
+            WordCountText.Text = $"({Words.Count})";
+
+        Loaded += (_, _) => ResizeGrid(9);
+    }
+
+    // ---------- ВСПОМОГАТЕЛЬНОЕ ----------
+
+    private Cell GetCell(int r, int c) => Cells[r * Size + c];
+
+    private void ResizeGrid(int newSize)
+    {
+        Size = newSize;
+        GridControl.Tag = newSize;
+
+        Cells.Clear();
+        bool readOnly = ModePlay?.IsChecked != true;
+        for (int r = 0; r < newSize; r++)
+            for (int c = 0; c < newSize; c++)
+                Cells.Add(new Cell { Row = r, Col = c, IsReadOnly = readOnly });
+
+        StatusText.Text = $"Поле {newSize}×{newSize}";
+    }
+
+    private void ShowErrors(List<string> errors)
+    {
+        ErrorsList.ItemsSource = errors;
+        ErrorPanel.Visibility = errors.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // ---------- ОБРАБОТЧИКИ XAML ----------
+
+    private void OnSizeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded) return; // первичная инициализация будет в Loaded
+        if (SizeCombo.SelectedItem is ComboBoxItem item &&
+            item.Tag is string tagStr && int.TryParse(tagStr, out int n))
+            ResizeGrid(n);
+    }
+
+    private void OnModeChanged(object sender, RoutedEventArgs e)
+    {
+        if (ModePlay == null) return;
+        bool play = ModePlay.IsChecked == true;
+
+        foreach (var c in Cells) c.Background = Brushes.White;
+
+        if (play)
+        {
+            foreach (var c in Cells)
+            {
+                if (!string.IsNullOrEmpty(c.Letter)) c.Solution = c.Letter;
+                c.Letter = "";
+                c.LetterForeground = Brushes.Black;
+                c.IsReadOnly = false;
+            }
+            StatusText.Text = "Режим разгадывания";
+        }
+        else
+        {
+            foreach (var c in Cells)
+            {
+                c.LetterForeground = Brushes.Black;
+                c.IsReadOnly = true;
+            }
+            StatusText.Text = "Режим редактора";
+        }
+        GenerateButton.IsEnabled = !play;
+    }
+
+    private void OnPlayClick(object sender, RoutedEventArgs e)
+    {
+        if (!Words.Any(w => w.Placed))
+        {
+            MessageBox.Show("Сначала сгенерируйте кроссворд.");
+            return;
+        }
+
+        ModePlay.IsChecked = true;
+        OnModeChanged(null, null);
+        StatusText.Text = "Режим разгадывания. Вводите буквы.";
+    }
+
+    private void OnGridMouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (ModePlay.IsChecked != true) return;
+
+        if (e.OriginalSource is FrameworkElement fe && fe.DataContext is Cell cell)
+        {
+            foreach (var c in Cells) c.Background = Brushes.White;
+
+            var word = Words.FirstOrDefault(w => w.Placed &&
+                ((w.Horizontal && w.Row == cell.Row && cell.Col >= w.Col && cell.Col < w.Col + w.Word.Length) ||
+                 (!w.Horizontal && w.Col == cell.Col && cell.Row >= w.Row && cell.Row < w.Row + w.Word.Length)));
+
+            if (word != null)
+            {
+                for (int i = 0; i < word.Word.Length; i++)
+                {
+                    int r = word.Horizontal ? word.Row : word.Row + i;
+                    int c = word.Horizontal ? word.Col + i : word.Col;
+                    GetCell(r, c).Background = Brushes.LightBlue;
+                }
+                StatusText.Text = $"Слово: {word.Question} ({word.Word.Length} букв)";
+            }
+            else
+            {
+                StatusText.Text = "Клетка не принадлежит ни одному слову.";
+            }
+        }
+    }
+
+    // ---------- F02: словарь ----------
+
+    private void OnAddWordClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Window
+        {
+            Title = "Добавить слово",
+            Width = 420,
+            Height = 240,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            ResizeMode = ResizeMode.NoResize
+        };
+
+        var sp = new StackPanel { Margin = new Thickness(14) };
+        sp.Children.Add(new TextBlock { Text = "Слово:" });
+        var wordBox = new TextBox { Margin = new Thickness(0, 4, 0, 10), Padding = new Thickness(4, 2, 4, 2) };
+        sp.Children.Add(wordBox);
+
+        sp.Children.Add(new TextBlock { Text = "Вопрос:" });
+        var qBox = new TextBox { Margin = new Thickness(0, 4, 0, 14), Height = 60, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Padding = new Thickness(4, 2, 4, 2) };
+        sp.Children.Add(qBox);
+
+        var okBtn = new Button { Content = "Добавить", Width = 110, HorizontalAlignment = HorizontalAlignment.Right };
+        sp.Children.Add(okBtn);
+        dlg.Content = sp;
+
+        okBtn.Click += (_, _) =>
+        {
+            var w = wordBox.Text.Trim().ToUpperInvariant();
+            var q = qBox.Text.Trim();
+
+            if (string.IsNullOrEmpty(w)) { MessageBox.Show("Пустое слово."); return; }
+
+            if (Words.Any(x => x.Word == w)) { MessageBox.Show("Такое слово уже есть."); return; }
+
+            Words.Add(new WordEntry { Word = w, Question = q });
+            dlg.Close();
+        };
+
+        dlg.ShowDialog();
+    }
+
+    private void OnImportClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog { Filter = "Текст (*.txt)|*.txt|Все файлы (*.*)|*.*" };
+        if (dlg.ShowDialog() != true) return;
+
+        int added = 0, skipped = 0;
+        foreach (var raw in File.ReadAllLines(dlg.FileName))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0) continue;
+
+            int sep = line.IndexOfAny(new[] { '\t', '|', '—', '–', ':' });
+            if (sep < 0) sep = line.IndexOf(" - ", StringComparison.Ordinal);
+
+            string w, q;
+            if (sep < 0) { w = line; q = ""; }
+            else { w = line[..sep].Trim(); q = line[(sep + 1)..].Trim().TrimStart('-', '—', '–', ':', '|').Trim(); }
+
+            w = w.ToUpperInvariant();
+            if (string.IsNullOrEmpty(w) || Words.Any(x => x.Word == w))
+            { skipped++; continue; }
+
+            Words.Add(new WordEntry { Word = w, Question = q });
+            added++;
+        }
+
+        StatusText.Text = $"Импорт: добавлено {added}, пропущено {skipped}";
+    }
+
+    // ---------- F03/F05: Проверить ----------
+
+    private void OnCheckClick(object sender, RoutedEventArgs e)
+    {
+        if (ModePlay.IsChecked == true) CheckInPlay();
+        else CheckInEditor();
+    }
+
+    private void CheckInEditor()
+    {
+        var errors = new List<string>();
+
+        foreach (var w in Words.Where(x => x.Placed))
+        {
+            for (int i = 0; i < w.Word.Length; i++)
+            {
+                int r = w.Horizontal ? w.Row : w.Row + i;
+                int c = w.Horizontal ? w.Col + i : w.Col;
+
+                if (r < 0 || c < 0 || r >= Size || c >= Size)
+                { errors.Add($"«{w.Word}» выходит за границы поля."); break; }
+
+                var cell = GetCell(r, c);
+                if (cell.Letter != w.Word[i].ToString())
+                    errors.Add($"«{w.Word}»: клетка ({r + 1},{c + 1}) — «{cell.Letter}», ожидалось «{w.Word[i]}».");
+            }
+        }
+
+        var cellsInWords = new HashSet<(int, int)>();
+        foreach (var w in Words.Where(x => x.Placed))
+        {
+            for (int i = 0; i < w.Word.Length; i++)
+            {
+                int r = w.Horizontal ? w.Row : w.Row + i;
+                int c = w.Horizontal ? w.Col + i : w.Col;
+                cellsInWords.Add((r, c));
+            }
+        }
+
+        for (int r = 0; r < Size; r++)
+        {
+            for (int c = 0; c < Size; c++)
+            {
+                if (!string.IsNullOrEmpty(GetCell(r, c).Letter) && !cellsInWords.Contains((r, c)))
+                {
+                    errors.Add($"Клетка ({r + 1},{c + 1}) содержит букву, но не принадлежит ни одному слову.");
+                }
+            }
+        }
+
+        ShowErrors(errors);
+        StatusText.Text = errors.Count == 0 ? "Проверка пройдена" : $"Найдено ошибок: {errors.Count}";
+    }
+
+    private void CheckInPlay()
+    {
+        int correct = 0, wrong = 0, blank = 0;
+        foreach (var c in Cells)
+        {
+            if (string.IsNullOrEmpty(c.Letter)) { c.LetterForeground = Brushes.Black; blank++; continue; }
+            if (c.Letter == c.Solution) { c.LetterForeground = Brushes.Green; correct++; }
+            else { c.LetterForeground = Brushes.Red; wrong++; }
+        }
+        ShowErrors(new List<string>());
+        StatusText.Text = $"Верно: {correct}, неверно: {wrong}, пусто: {blank}";
+    }
+
+    // ---------- F04: генерация ----------
+
+    private void OnGenerateClick(object sender, RoutedEventArgs e)
+    {
+        if (Words.Count == 0) { MessageBox.Show("Сначала добавьте слова."); return; }
+
+        foreach (var c in Cells) { c.Letter = ""; c.Solution = ""; c.Number = ""; }
+        foreach (var w in Words) { w.Placed = false; w.Row = -1; w.Col = -1; }
+
+        var placed = new List<WordEntry>();
+        var words = Words.OrderByDescending(w => w.Word.Length).ToList();
+
+        var first = words[0];
+        if (first.Word.Length <= Size)
+        {
+            int r0 = Size / 2;
+            int c0 = Math.Max(0, (Size - first.Word.Length) / 2);
+            PlaceWord(first, r0, c0, true);
+            placed.Add(first);
+        }
+        first.Placed = placed.Contains(first);
+
+        foreach (var w in words.Skip(1))
+            if (TryPlaceWord(w, placed)) placed.Add(w);
+
+        NumberWords(placed);
+        UpdateWordStatuses(placed);
+        UpdatePlacementStatus();
+
+        StatusText.Text = $"Размещено {placed.Count} из {Words.Count}";
+    }
+
+    private bool TryPlaceWord(WordEntry word, List<WordEntry> placed)
+    {
+        if (word.Word.Length > Size) return false;
+
+        foreach (var p in placed)
+        {
+            for (int i = 0; i < p.Word.Length; i++)
+                for (int j = 0; j < word.Word.Length; j++)
+                {
+                    if (p.Word[i] != word.Word[j]) continue;
+
+                    int row, col;
+                    bool horiz = !p.Horizontal;
+
+                    if (horiz) { row = p.Row + i; col = p.Col - j; }
+                    else { row = p.Row - j; col = p.Col + i; }
+
+                    if (!CanPlace(word.Word, row, col, horiz)) continue;
+
+                    PlaceWord(word, row, col, horiz);
+                    return true;
+                }
+        }
+        return false;
+    }
+
+    private bool CanPlace(string word, int row, int col, bool horiz)
+    {
+        if (row < 0 || col < 0) return false;
+        if (horiz && col + word.Length > Size) return false;
+        if (!horiz && row + word.Length > Size) return false;
+
+        for (int i = 0; i < word.Length; i++)
+        {
+            int r = horiz ? row : row + i;
+            int c = horiz ? col + i : col;
+            var cell = GetCell(r, c);
+            if (cell.Letter != "" && cell.Letter != word[i].ToString()) return false;
+        }
+
+        if (horiz)
+        {
+            if (col > 0 && GetCell(row, col - 1).Letter != "") return false;
+            if (col + word.Length < Size && GetCell(row, col + word.Length).Letter != "") return false;
+        }
+        else
+        {
+            if (row > 0 && GetCell(row - 1, col).Letter != "") return false;
+            if (row + word.Length < Size && GetCell(row + word.Length, col).Letter != "") return false;
+        }
+        return true;
+    }
+
+    private void PlaceWord(WordEntry w, int row, int col, bool horiz)
+    {
+        w.Row = row; w.Col = col; w.Horizontal = horiz; w.Placed = true;
+        for (int i = 0; i < w.Word.Length; i++)
+        {
+            int r = horiz ? row : row + i;
+            int c = horiz ? col + i : col;
+            var cell = GetCell(r, c);
+            cell.Letter = w.Word[i].ToString();
+            cell.Solution = w.Word[i].ToString();
+        }
+    }
+
+    private void NumberWords(List<WordEntry> placed)
+    {
+        foreach (var c in Cells) c.Number = "";
+        int next = 1;
+        foreach (var w in placed.OrderBy(p => p.Row).ThenBy(p => p.Col))
+        {
+            var cell = GetCell(w.Row, w.Col);
+            if (string.IsNullOrEmpty(cell.Number))
+            {
+                cell.Number = next.ToString();
+                next++;
+            }
+        }
+    }
+
+    private void UpdateWordStatuses(List<WordEntry> placed)
+    {
+        foreach (var w in Words)
+        {
+            if (w.Placed)
+            {
+                w.StatusIcon = "✅";
+                w.StatusText = $"Размещено ({w.Row + 1},{w.Col + 1}){(w.Horizontal ? " →" : " ↓")}";
+            }
+            else
+            {
+                w.StatusIcon = "⚠️";
+                w.StatusText = "Не размещено";
+            }
+        }
+    }
+
+    private void UpdatePlacementStatus()
+    {
+        int p = Words.Count(w => w.Placed);
+        PlacementStatus.Text = $"Размещено: {p} из {Words.Count}";
+    }
+
+    // ---------- F06: сохранение / экспорт ----------
+
+    private void OnSaveClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SaveFileDialog { Filter = "Кроссворд (*.json)|*.json", FileName = "crossword.json" };
+        if (dlg.ShowDialog() != true) return;
+
+        var data = new
+        {
+            Name = ProjectNameBox.Text,
+            Size,
+            Words = Words.Select(w => new { w.Word, w.Question, w.Row, w.Col, w.Horizontal, w.Placed }).ToList(),
+            Solutions = Cells.Select(c => c.Solution).ToList()
+        };
+        File.WriteAllText(dlg.FileName, JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }));
+        StatusText.Text = "Сохранено: " + Path.GetFileName(dlg.FileName);
+    }
+
+    private void OnExportPng(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SaveFileDialog { Filter = "PNG (*.png)|*.png" };
+        if (dlg.ShowDialog() != true) return;
+
+        GridControl.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        GridControl.Arrange(new Rect(GridControl.DesiredSize));
+        GridControl.UpdateLayout();
+
+        var rtbGrid = new RenderTargetBitmap(
+            (int)Math.Max(1, GridControl.ActualWidth) * 2,
+            (int)Math.Max(1, GridControl.ActualHeight) * 2,
+            192, 192, PixelFormats.Pbgra32);
+        rtbGrid.Render(GridControl);
+
+        var stack = new StackPanel { Background = Brushes.White };
+        stack.Children.Add(new Border
+        {
+            Padding = new Thickness(20),
+            Child = new Image { Source = rtbGrid, Width = GridControl.ActualWidth * 2, Height = GridControl.ActualHeight * 2 }
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = BuildQuestionsText(withAnswers: false),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(20, 0, 20, 20),
+            FontSize = 14
+        });
+
+        stack.Measure(new Size(1200, double.PositiveInfinity));
+        stack.Arrange(new Rect(stack.DesiredSize));
+        stack.UpdateLayout();
+
+        var rtb = new RenderTargetBitmap(
+            (int)Math.Max(1, stack.ActualWidth), (int)Math.Max(1, stack.ActualHeight),
+            96, 96, PixelFormats.Pbgra32);
+        rtb.Render(stack);
+
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(rtb));
+        using var fs = File.Create(dlg.FileName);
+        enc.Save(fs);
+
+        StatusText.Text = "PNG сохранён (без ответов)";
+    }
+
+    private void OnExportHtml(object sender, RoutedEventArgs e)
+        => ExportHtml(withAnswers: false);
+
+    private void OnExportKey(object sender, RoutedEventArgs e)
+        => ExportHtml(withAnswers: true);
+
+    private void ExportHtml(bool withAnswers)
+    {
+        var dlg = new SaveFileDialog { Filter = "HTML (*.html)|*.html", FileName = "crossword.html" };
+        if (dlg.ShowDialog() != true) return;
+        File.WriteAllText(dlg.FileName, BuildHtml(withAnswers), Encoding.UTF8);
+        StatusText.Text = withAnswers ? "HTML с ответами сохранён" : "HTML без ответов сохранён";
+    }
+
+    private string BuildQuestionsText(bool withAnswers)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(ProjectNameBox.Text);
+        sb.AppendLine();
+
+        var horiz = Words.Where(w => w.Placed && w.Horizontal)
+                         .OrderBy(w => GetCell(w.Row, w.Col).Number).ToList();
+        var vert = Words.Where(w => w.Placed && !w.Horizontal)
+                        .OrderBy(w => GetCell(w.Row, w.Col).Number).ToList();
+
+        sb.AppendLine("По горизонтали:");
+        foreach (var w in horiz)
+            sb.AppendLine($"  {GetCell(w.Row, w.Col).Number}. {w.Question} ({w.Word.Length}){(withAnswers ? " — " + w.Word : "")}");
+        sb.AppendLine();
+        sb.AppendLine("По вертикали:");
+        foreach (var w in vert)
+            sb.AppendLine($"  {GetCell(w.Row, w.Col).Number}. {w.Question} ({w.Word.Length}){(withAnswers ? " — " + w.Word : "")}");
+        return sb.ToString();
+    }
+
+    private string BuildHtml(bool withAnswers)
+    {
+        var sb = new StringBuilder();
+        sb.Append("<!DOCTYPE html><html><head><meta charset='utf-8'><title>")
+          .Append(WebUtility.HtmlEncode(ProjectNameBox.Text))
+          .Append("</title><style>")
+          .Append("body{font-family:Arial,sans-serif;margin:24px;color:#222;}")
+          .Append("h1{font-size:22px;}")
+          .Append("table.cross{border-collapse:collapse;margin:16px 0 24px;}")
+          .Append("table.cross td{border:1px solid #333;width:38px;height:38px;text-align:center;font-size:18px;font-weight:bold;position:relative;}")
+          .Append("td .num{position:absolute;top:0;left:3px;font-size:9px;font-weight:normal;color:#555;}")
+          .Append("h2{font-size:16px;margin:16px 0 6px;}")
+          .Append("ol{margin:0 0 12px 20px;padding:0;}")
+          .Append("li{margin:4px 0;}")
+          .Append("</style></head><body>");
+        sb.Append("<h1>").Append(WebUtility.HtmlEncode(ProjectNameBox.Text)).Append("</h1>");
+
+        sb.Append("<table class='cross'>");
+        for (int r = 0; r < Size; r++)
+        {
+            sb.Append("<tr>");
+            for (int c = 0; c < Size; c++)
+            {
+                var cell = GetCell(r, c);
+                sb.Append("<td>");
+                if (!string.IsNullOrEmpty(cell.Number))
+                    sb.Append("<span class='num'>").Append(cell.Number).Append("</span>");
+                if (withAnswers) sb.Append(WebUtility.HtmlEncode(cell.Solution));
+                sb.Append("</td>");
+            }
+            sb.Append("</tr>");
+        }
+        sb.Append("</table>");
+
+        var horiz = Words.Where(w => w.Placed && w.Horizontal)
+                         .OrderBy(w => GetCell(w.Row, w.Col).Number).ToList();
+        var vert = Words.Where(w => w.Placed && !w.Horizontal)
+                        .OrderBy(w => GetCell(w.Row, w.Col).Number).ToList();
+
+        sb.Append("<h2>По горизонтали:</h2><ol>");
+        foreach (var w in horiz)
+            sb.Append("<li>").Append(WebUtility.HtmlEncode(w.Question)).Append(" (").Append(w.Word.Length).Append(")</li>");
+        sb.Append("</ol>");
+
+        sb.Append("<h2>По вертикали:</h2><ol>");
+        foreach (var w in vert)
+            sb.Append("<li>").Append(WebUtility.HtmlEncode(w.Question)).Append(" (").Append(w.Word.Length).Append(")</li>");
+        sb.Append("</ol>");
+
+        sb.Append("</body></html>");
+        return sb.ToString();
+    }
+}
