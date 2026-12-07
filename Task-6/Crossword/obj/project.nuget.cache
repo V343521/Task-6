@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "dgSpecHash": "pm3fcLM7cWk=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\Димон\\Downloads\\Task-6-Zateev\\Task-6-Zateev\\Task-6\\Crossword\\Crossword.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\Димон\\.nuget\\packages\\microsoft.windowsdesktop.app.ref\\9.0.23\\microsoft.windowsdesktop.app.ref.9.0.23.nupkg.sha512",
+    "C:\\Users\\Димон\\.nuget\\packages\\microsoft.netcore.app.ref\\9.0.23\\microsoft.netcore.app.ref.9.0.23.nupkg.sha512",
+    "C:\\Users\\Димон\\.nuget\\packages\\microsoft.aspnetcore.app.ref\\9.0.23\\microsoft.aspnetcore.app.ref.9.0.23.nupkg.sha512",
+    "C:\\Users\\Димон\\.nuget\\packages\\microsoft.netcore.app.host.win-x64\\9.0.23\\microsoft.netcore.app.host.win-x64.9.0.23.nupkg.sha512"
+  ],
+  "logs": []
+}
