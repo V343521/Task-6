@@ -1,9 +1,10 @@
 ﻿using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
-using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -12,8 +13,19 @@ using Microsoft.Win32;
 
 namespace Crossword;
 
-public partial class MainWindow : Window
+public partial class MainWindow : Window, INotifyPropertyChanged
 {
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? name = null)
+        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
+    private bool _isPlayMode;
+    public bool IsPlayMode
+    {
+        get => _isPlayMode;
+        private set { if (_isPlayMode != value) { _isPlayMode = value; OnPropertyChanged(); } }
+    }
+
     private readonly ObservableCollection<Cell> Cells = new();
     private readonly ObservableCollection<WordEntry> Words = new();
     private int Size = 9;
@@ -22,17 +34,25 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
-        GridControl.Tag = 9;                 // int, чтобы UniformGrid.Columns сработал
+        GridControl.Tag = 9;
         GridControl.ItemsSource = Cells;
         WordsList.ItemsSource = Words;
 
-        Words.CollectionChanged += (_, _) =>
-            WordCountText.Text = $"({Words.Count})";
+        Words.CollectionChanged += (_, _) => UpdateWordListState();
+        UpdateWordListState();
 
         Loaded += (_, _) => ResizeGrid(9);
     }
 
     // ---------- ВСПОМОГАТЕЛЬНОЕ ----------
+
+    private void UpdateWordListState()
+    {
+        WordCountText.Text = Words.Count.ToString();
+        SizeCombo.IsEnabled = Words.Count == 0;
+        ClearAllButton.IsEnabled = Words.Count > 0;
+        GenerateButton.IsEnabled = (ModePlay?.IsChecked != true) && Words.Count > 0;
+    }
 
     private Cell GetCell(int r, int c) => Cells[r * Size + c];
 
@@ -60,7 +80,7 @@ public partial class MainWindow : Window
 
     private void OnSizeChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!IsLoaded) return; // первичная инициализация будет в Loaded
+        if (!IsLoaded) return;
         if (SizeCombo.SelectedItem is ComboBoxItem item &&
             item.Tag is string tagStr && int.TryParse(tagStr, out int n))
             ResizeGrid(n);
@@ -70,6 +90,7 @@ public partial class MainWindow : Window
     {
         if (ModePlay == null) return;
         bool play = ModePlay.IsChecked == true;
+        IsPlayMode = play;
 
         foreach (var c in Cells) c.Background = Brushes.White;
 
@@ -93,7 +114,8 @@ public partial class MainWindow : Window
             }
             StatusText.Text = "Режим редактора";
         }
-        GenerateButton.IsEnabled = !play;
+
+        GenerateButton.IsEnabled = !play && Words.Count > 0;
     }
 
     private void OnPlayClick(object sender, RoutedEventArgs e)
@@ -171,7 +193,6 @@ public partial class MainWindow : Window
             var q = qBox.Text.Trim();
 
             if (string.IsNullOrEmpty(w)) { MessageBox.Show("Пустое слово."); return; }
-
             if (Words.Any(x => x.Word == w)) { MessageBox.Show("Такое слово уже есть."); return; }
 
             Words.Add(new WordEntry { Word = w, Question = q });
@@ -179,6 +200,51 @@ public partial class MainWindow : Window
         };
 
         dlg.ShowDialog();
+    }
+
+    private void OnDeleteWordClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not WordEntry w) return;
+
+        bool wasPlaced = w.Placed;
+        Words.Remove(w);
+
+        if (wasPlaced)
+        {
+            // Удаление размещённого слова делает раскладку невалидной — сбрасываем всё
+            if (ModePlay.IsChecked == true) ModeEditor.IsChecked = true;
+
+            foreach (var c in Cells) { c.Letter = ""; c.Solution = ""; c.Number = ""; c.Background = Brushes.White; }
+            foreach (var other in Words) { other.Placed = false; other.Row = -1; other.Col = -1; other.DisplayNumber = ""; }
+
+            UpdateWordStatuses(new List<WordEntry>());
+            UpdatePlacementStatus();
+            ShowErrors(new List<string>());
+            StatusText.Text = $"Удалено слово «{w.Word}». Сгенерируйте кроссворд заново.";
+        }
+        else
+        {
+            UpdatePlacementStatus();
+            StatusText.Text = $"Удалено слово: {w.Word}";
+        }
+    }
+
+    private void OnClearAllClick(object sender, RoutedEventArgs e)
+    {
+        if (Words.Count == 0) return;
+
+        if (MessageBox.Show($"Удалить все слова из списка ({Words.Count} шт.)?",
+                "Подтверждение", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+
+        if (ModePlay.IsChecked == true) ModeEditor.IsChecked = true;
+
+        Words.Clear();
+        foreach (var c in Cells) { c.Letter = ""; c.Solution = ""; c.Number = ""; c.Background = Brushes.White; }
+
+        ShowErrors(new List<string>());
+        UpdatePlacementStatus();
+        StatusText.Text = "Список слов очищен";
     }
 
     private void OnImportClick(object sender, RoutedEventArgs e)
@@ -284,7 +350,7 @@ public partial class MainWindow : Window
         if (Words.Count == 0) { MessageBox.Show("Сначала добавьте слова."); return; }
 
         foreach (var c in Cells) { c.Letter = ""; c.Solution = ""; c.Number = ""; }
-        foreach (var w in Words) { w.Placed = false; w.Row = -1; w.Col = -1; }
+        foreach (var w in Words) { w.Placed = false; w.Row = -1; w.Col = -1; w.DisplayNumber = ""; }
 
         var placed = new List<WordEntry>();
         var words = Words.OrderByDescending(w => w.Word.Length).ToList();
@@ -378,6 +444,8 @@ public partial class MainWindow : Window
     private void NumberWords(List<WordEntry> placed)
     {
         foreach (var c in Cells) c.Number = "";
+        foreach (var w in Words) w.DisplayNumber = "";
+
         int next = 1;
         foreach (var w in placed.OrderBy(p => p.Row).ThenBy(p => p.Col))
         {
@@ -387,6 +455,7 @@ public partial class MainWindow : Window
                 cell.Number = next.ToString();
                 next++;
             }
+            w.DisplayNumber = cell.Number;
         }
     }
 
@@ -415,20 +484,28 @@ public partial class MainWindow : Window
 
     // ---------- F06: сохранение / экспорт ----------
 
+    // Сохраняем в txt-формат, совместимый с OnImportClick: «СЛОВО<TAB>Вопрос»
     private void OnSaveClick(object sender, RoutedEventArgs e)
     {
-        var dlg = new SaveFileDialog { Filter = "Кроссворд (*.json)|*.json", FileName = "crossword.json" };
+        if (Words.Count == 0)
+        {
+            MessageBox.Show("Список слов пуст — нечего сохранять.");
+            return;
+        }
+
+        var dlg = new SaveFileDialog
+        {
+            Filter = "Текст (*.txt)|*.txt|Все файлы (*.*)|*.*",
+            FileName = $"{ProjectNameBox.Text}.txt"
+        };
         if (dlg.ShowDialog() != true) return;
 
-        var data = new
-        {
-            Name = ProjectNameBox.Text,
-            Size,
-            Words = Words.Select(w => new { w.Word, w.Question, w.Row, w.Col, w.Horizontal, w.Placed }).ToList(),
-            Solutions = Cells.Select(c => c.Solution).ToList()
-        };
-        File.WriteAllText(dlg.FileName, JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }));
-        StatusText.Text = "Сохранено: " + Path.GetFileName(dlg.FileName);
+        var sb = new StringBuilder();
+        foreach (var w in Words)
+            sb.AppendLine($"{w.Word}\t{w.Question}");
+
+        File.WriteAllText(dlg.FileName, sb.ToString(), Encoding.UTF8);
+        StatusText.Text = "Сохранено: " + Path.GetFileName(dlg.FileName) + " (файл подходит для импорта)";
     }
 
     private void OnExportPng(object sender, RoutedEventArgs e)
