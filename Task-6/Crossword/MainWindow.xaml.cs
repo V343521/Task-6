@@ -29,6 +29,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private readonly ObservableCollection<Cell> Cells = new();
     private readonly ObservableCollection<WordEntry> Words = new();
     private int Size = 9;
+    private WordEntry? _activeWord = null;
+    private (int Row, int Col)? _lastClickCell = null;
 
     public MainWindow()
     {
@@ -89,6 +91,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void OnModeChanged(object sender, RoutedEventArgs e)
     {
         if (ModePlay == null) return;
+        _activeWord = null;
+        _lastClickCell = null;
         bool play = ModePlay.IsChecked == true;
         IsPlayMode = play;
 
@@ -134,30 +138,42 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void OnGridMouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         if (ModePlay.IsChecked != true) return;
+        if (e.OriginalSource is not FrameworkElement fe || fe.DataContext is not Cell cell) return;
 
-        if (e.OriginalSource is FrameworkElement fe && fe.DataContext is Cell cell)
+        var wordsAtCell = Words.Where(w => ContainsCell(w, cell.Row, cell.Col)).ToList();
+
+        if (wordsAtCell.Count == 0)
         {
+            _activeWord = null;
+            _lastClickCell = (cell.Row, cell.Col);
             foreach (var c in Cells) c.Background = Brushes.White;
-
-            var word = Words.FirstOrDefault(w => w.Placed &&
-                ((w.Horizontal && w.Row == cell.Row && cell.Col >= w.Col && cell.Col < w.Col + w.Word.Length) ||
-                 (!w.Horizontal && w.Col == cell.Col && cell.Row >= w.Row && cell.Row < w.Row + w.Word.Length)));
-
-            if (word != null)
-            {
-                for (int i = 0; i < word.Word.Length; i++)
-                {
-                    int r = word.Horizontal ? word.Row : word.Row + i;
-                    int c = word.Horizontal ? word.Col + i : word.Col;
-                    GetCell(r, c).Background = Brushes.LightBlue;
-                }
-                StatusText.Text = $"Слово: {word.Question} ({word.Word.Length} букв)";
-            }
-            else
-            {
-                StatusText.Text = "Клетка не принадлежит ни одному слову.";
-            }
+            StatusText.Text = "Клетка не принадлежит ни одному слову.";
+            return;
         }
+
+        bool sameCell = _lastClickCell == (cell.Row, cell.Col);
+
+        if (wordsAtCell.Count == 1)
+        {
+            _activeWord = wordsAtCell[0];
+        }
+        else
+        {
+            // Клетка на пересечении — можно переключаться повторным кликом
+            if (sameCell && _activeWord != null && wordsAtCell.Contains(_activeWord))
+                _activeWord = wordsAtCell.First(w => w != _activeWord);
+            else if (_activeWord != null && wordsAtCell.Contains(_activeWord))
+                _activeWord = _activeWord; // оставить как есть
+            else
+                _activeWord = wordsAtCell[0];
+        }
+
+        _lastClickCell = (cell.Row, cell.Col);
+
+        HighlightActiveWord();
+
+        e.Handled = true;
+        FocusCell(cell.Row, cell.Col);
     }
 
     // ---------- F02: словарь ----------
@@ -206,6 +222,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         if (sender is not Button btn || btn.Tag is not WordEntry w) return;
 
+        if (_activeWord == w) _activeWord = null;
+        _lastClickCell = null;
+
         bool wasPlaced = w.Placed;
         Words.Remove(w);
 
@@ -240,6 +259,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (ModePlay.IsChecked == true) ModeEditor.IsChecked = true;
 
         Words.Clear();
+        _activeWord = null;
+        _lastClickCell = null;
         foreach (var c in Cells) { c.Letter = ""; c.Solution = ""; c.Number = ""; c.Background = Brushes.White; }
 
         ShowErrors(new List<string>());
@@ -368,6 +389,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         foreach (var w in words.Skip(1))
             if (TryPlaceWord(w, placed)) placed.Add(w);
 
+        _activeWord = null;
+        _lastClickCell = null;
+
         NumberWords(placed);
         UpdateWordStatuses(placed);
         UpdatePlacementStatus();
@@ -401,20 +425,114 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         return false;
     }
 
+    private void OnCellTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (ModePlay.IsChecked != true) return;
+        if (sender is not TextBox tb || tb.DataContext is not Cell cell) return;
+        if (string.IsNullOrEmpty(tb.Text)) return; // стёрли — обрабатывается в PreviewKeyDown
+        if (_activeWord == null || !_activeWord.Placed || !Words.Contains(_activeWord)) return;
+        if (!ContainsCell(_activeWord, cell.Row, cell.Col)) return;
+
+        int idx = GetCellIndexInWord(_activeWord, cell.Row, cell.Col);
+        int nextIdx = idx + 1;
+        if (nextIdx < _activeWord.Word.Length)
+        {
+            int nextR = _activeWord.Horizontal ? _activeWord.Row : _activeWord.Row + nextIdx;
+            int nextC = _activeWord.Horizontal ? _activeWord.Col + nextIdx : _activeWord.Col;
+            FocusCell(nextR, nextC);
+        }
+    }
+
+    private void OnCellPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (ModePlay.IsChecked != true) return;
+        if (sender is not TextBox tb || tb.DataContext is not Cell cell) return;
+        if (_activeWord == null || !_activeWord.Placed || !Words.Contains(_activeWord)) return;
+        if (!ContainsCell(_activeWord, cell.Row, cell.Col)) return;
+
+        if (e.Key == System.Windows.Input.Key.Back)
+        {
+            e.Handled = true;
+
+            // Стереть текущую, если в ней есть буква
+            if (!string.IsNullOrEmpty(cell.Letter))
+                cell.Letter = "";
+
+            // И уйти на предыдущую клетку в слове
+            int idx = GetCellIndexInWord(_activeWord, cell.Row, cell.Col);
+            if (idx > 0)
+            {
+                int prevIdx = idx - 1;
+                int prevR = _activeWord.Horizontal ? _activeWord.Row : _activeWord.Row + prevIdx;
+                int prevC = _activeWord.Horizontal ? _activeWord.Col + prevIdx : _activeWord.Col;
+                FocusCell(prevR, prevC);
+            }
+        }
+        else if (e.Key == System.Windows.Input.Key.Delete)
+        {
+            e.Handled = true;
+            cell.Letter = "";
+        }
+    }
+
+    private void HighlightActiveWord()
+    {
+        foreach (var c in Cells) c.Background = Brushes.White;
+        if (_activeWord == null) return;
+
+        for (int i = 0; i < _activeWord.Word.Length; i++)
+        {
+            int r = _activeWord.Horizontal ? _activeWord.Row : _activeWord.Row + i;
+            int c = _activeWord.Horizontal ? _activeWord.Col + i : _activeWord.Col;
+            GetCell(r, c).Background = Brushes.LightBlue;
+        }
+        StatusText.Text = $"Слово: {_activeWord.Question} ({_activeWord.Word.Length} букв)";
+    }
+
+    private void FocusCell(int row, int col)
+    {
+        var target = GetCell(row, col);
+        var container = GridControl.ItemContainerGenerator.ContainerFromItem(target) as ContentPresenter;
+        if (container == null) return;
+        var tb = FindVisualChild<TextBox>(container);
+        if (tb != null)
+        {
+            tb.Focus();
+            tb.SelectAll();
+        }
+    }
+
+    private static bool ContainsCell(WordEntry w, int row, int col)
+    {
+        if (!w.Placed) return false;
+        return w.Horizontal
+            ? w.Row == row && col >= w.Col && col < w.Col + w.Word.Length
+            : w.Col == col && row >= w.Row && row < w.Row + w.Word.Length;
+    }
+
+    private static int GetCellIndexInWord(WordEntry w, int row, int col)
+        => w.Horizontal ? col - w.Col : row - w.Row;
+
+    private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T t) return t;
+            var deeper = FindVisualChild<T>(child);
+            if (deeper != null) return deeper;
+        }
+        return null;
+    }
+
     private bool CanPlace(string word, int row, int col, bool horiz)
     {
+        // Проверка выхода за границы
         if (row < 0 || col < 0) return false;
         if (horiz && col + word.Length > Size) return false;
         if (!horiz && row + word.Length > Size) return false;
 
-        for (int i = 0; i < word.Length; i++)
-        {
-            int r = horiz ? row : row + i;
-            int c = horiz ? col + i : col;
-            var cell = GetCell(r, c);
-            if (cell.Letter != "" && cell.Letter != word[i].ToString()) return false;
-        }
-
+        // Проверка клеток перед началом и после конца слова
         if (horiz)
         {
             if (col > 0 && GetCell(row, col - 1).Letter != "") return false;
@@ -424,6 +542,34 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             if (row > 0 && GetCell(row - 1, col).Letter != "") return false;
             if (row + word.Length < Size && GetCell(row + word.Length, col).Letter != "") return false;
+        }
+
+        // Проверка каждой клетки слова
+        for (int i = 0; i < word.Length; i++)
+        {
+            int r = horiz ? row : row + i;
+            int c = horiz ? col + i : col;
+            var cell = GetCell(r, c);
+
+            if (cell.Letter != "")
+            {
+                // Если клетка занята, буквы должны совпадать (это пересечение)
+                if (cell.Letter != word[i].ToString()) return false;
+            }
+            else
+            {
+                // Если клетка пуста, проверяем, чтобы не было касаний с других сторон
+                if (horiz)
+                {
+                    if (r > 0 && GetCell(r - 1, c).Letter != "") return false; // Слово сверху
+                    if (r < Size - 1 && GetCell(r + 1, c).Letter != "") return false; // Слово снизу
+                }
+                else
+                {
+                    if (c > 0 && GetCell(r, c - 1).Letter != "") return false; // Слово слева
+                    if (c < Size - 1 && GetCell(r, c + 1).Letter != "") return false; // Слово справа
+                }
+            }
         }
         return true;
     }
@@ -562,7 +708,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void ExportHtml(bool withAnswers)
     {
-        var dlg = new SaveFileDialog { Filter = "HTML (*.html)|*.html", FileName = "crossword.html" };
+        var dlg = new SaveFileDialog { Filter = "HTML (*.html)|*.html", FileName = $"{ProjectNameBox.Text}.html" };
         if (dlg.ShowDialog() != true) return;
         File.WriteAllText(dlg.FileName, BuildHtml(withAnswers), Encoding.UTF8);
         StatusText.Text = withAnswers ? "HTML с ответами сохранён" : "HTML без ответов сохранён";
