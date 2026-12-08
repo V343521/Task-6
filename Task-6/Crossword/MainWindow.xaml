@@ -138,7 +138,7 @@
                             <MenuItem Header="PNG (без ответов)" Click="OnExportPng"/>
                             <MenuItem Header="HTML (без ответов)" Click="OnExportHtml"/>
                             <Separator/>
-                            <MenuItem Header="Ключ с ответами" Click="OnExportKey"/>
+                            <MenuItem Header="HTML с ответами" Click="OnExportKey"/>
                         </MenuItem>
                     </Menu>
                 </StackPanel>
