@@ -329,6 +329,8 @@
                                                    Margin="3,2,0,0"/>
                                         <TextBox Text="{Binding Letter, UpdateSourceTrigger=PropertyChanged, Mode=TwoWay}"
                                                  BorderThickness="0" Background="Transparent"
+                                                 TextChanged="OnCellTextChanged" 
+                                                 PreviewKeyDown="OnCellPreviewKeyDown"
                                                  HorizontalContentAlignment="Center"
                                                  VerticalContentAlignment="Center"
                                                  FontSize="18" FontWeight="Bold" MaxLength="1"
